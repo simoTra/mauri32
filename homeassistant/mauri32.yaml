@@ -1,0 +1,147 @@
+# Package Home Assistant per il pannello mauri32.
+#
+# Installazione:
+#   1. Copia questo file in /config/packages/mauri32.yaml
+#   2. In configuration.yaml (se non c'è già):
+#        homeassistant:
+#          packages: !include_dir_named packages
+#   3. Sostituisci gli entity_id di esempio (cerca "SOSTITUISCI") con i tuoi
+#   4. Strumenti per sviluppatori → YAML → Controlla configurazione, poi riavvia
+#
+# Le entità del pannello (luce, modalità, durata, velocità) compaiono da sole
+# tramite MQTT discovery, sotto il dispositivo "mauri32".
+
+script:
+  # Mostra un messaggio sul pannello. Richiamabile da qualsiasi automazione:
+  #   - action: script.mauri32_notify
+  #     data: { text: "Lavatrice finita", color: "#00c0ff", duration: 15 }
+  mauri32_notify:
+    alias: Notifica su mauri32
+    icon: mdi:message-alert
+    mode: parallel
+    fields:
+      text:
+        description: Testo da mostrare (scorre se lungo)
+        required: true
+        selector: { text: }
+      color:
+        description: Colore esadecimale
+        default: "#ffaa00"
+        selector: { text: }
+      duration:
+        description: Secondi di visualizzazione
+        default: 10
+        selector: { number: { min: 1, max: 600, unit_of_measurement: s } }
+      blink:
+        description: Lampeggia
+        default: false
+        selector: { boolean: }
+    sequence:
+      - action: mqtt.publish
+        data:
+          topic: mauri32/alert
+          payload: >-
+            {{ {'text': text,
+                'color': color | default('#ffaa00'),
+                'duration': duration | default(10) | int,
+                'blink': blink | default(false) | bool} | to_json }}
+
+automation:
+  # Riga informativa sotto l'orologio. Max ~10 caratteri per restare ferma,
+  # altrimenti scorre.
+  - id: mauri32_info
+    alias: mauri32 - info sotto l'orologio
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id:
+          - sensor.temperatura_interna  # SOSTITUISCI
+          - sensor.temperatura_esterna  # SOSTITUISCI
+      - trigger: homeassistant
+        event: start
+      - trigger: time_pattern
+        minutes: /15
+    actions:
+      - action: mqtt.publish
+        data:
+          topic: mauri32/data/info
+          retain: true
+          payload: >-
+            {{ states('sensor.temperatura_interna') | float(0) | round(1) }}°
+            {{ states('sensor.temperatura_esterna') | float(0) | round(0) | int }}°
+
+  # Prossimi due eventi del calendario
+  - id: mauri32_calendar
+    alias: mauri32 - calendario
+    mode: queued
+    triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: time_pattern
+        minutes: /10
+    variables:
+      calendario: calendar.famiglia  # SOSTITUISCI
+    actions:
+      - action: calendar.get_events
+        target:
+          entity_id: "{{ calendario }}"
+        data:
+          duration: { days: 7 }
+        response_variable: agenda
+      - action: mqtt.publish
+        data:
+          topic: mauri32/data/calendar
+          retain: true
+          payload: >-
+            {% set giorni = ['lun','mar','mer','gio','ven','sab','dom'] %}
+            {% set oggi = now().date() %}
+            {% set ns = namespace(out=[]) %}
+            {% for e in (agenda[calendario].events | sort(attribute='start'))[:2] %}
+              {% set s = as_local(as_datetime(e.start)) %}
+              {% set ora = s.strftime('%H:%M') if 'T' in e.start else '' %}
+              {% if s.date() == oggi %}{% set g = 'oggi' %}
+              {% elif s.date() == oggi + timedelta(days=1) %}{% set g = 'domani' %}
+              {% else %}{% set g = giorni[s.weekday()] ~ ' ' ~ s.day %}{% endif %}
+              {% set ns.out = ns.out + [{'when': (g ~ ' ' ~ ora) | trim, 'title': e.summary}] %}
+            {% endfor %}
+            {{ ns.out | to_json }}
+
+  # Allarmi di sicurezza: rosso lampeggiante, ripetuto finché il sensore resta attivo
+  - id: mauri32_security
+    alias: mauri32 - allarmi sicurezza
+    mode: parallel
+    triggers:
+      - trigger: state
+        entity_id:
+          - binary_sensor.fumo_cucina  # SOSTITUISCI
+          - binary_sensor.perdita_acqua_bagno  # SOSTITUISCI
+        to: "on"
+    actions:
+      - repeat:
+          while:
+            - condition: template
+              value_template: "{{ is_state(trigger.entity_id, 'on') }}"
+          sequence:
+            - action: script.mauri32_notify
+              data:
+                text: "{{ state_attr(trigger.entity_id, 'friendly_name') }}!"
+                color: "#ff0000"
+                duration: 60
+                blink: true
+            - delay: 55
+
+  # Porte/finestre: avviso non lampeggiante
+  - id: mauri32_doors
+    alias: mauri32 - porte aperte
+    mode: parallel
+    triggers:
+      - trigger: state
+        entity_id:
+          - binary_sensor.porta_ingresso  # SOSTITUISCI
+        to: "on"
+    actions:
+      - action: script.mauri32_notify
+        data:
+          text: "{{ state_attr(trigger.entity_id, 'friendly_name') }} aperta"
+          color: "#ffaa00"
+          duration: 15

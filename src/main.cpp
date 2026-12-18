@@ -1,24 +1,18 @@
 #include <Arduino.h>
+#include <ArduinoJson.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include <ESP32-VirtualMatrixPanel-I2S-DMA.h>
 #include <ESPmDNS.h>
-#include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 
+#include "canvas.h"
+#include "config.h"
 #include "effects.h"
+#include "ha.h"
+#include "screens.h"
+#include "settings.h"
 #include "web_page.h"
-
-#if __has_include("secrets.h")
-#include "secrets.h"
-#else
-#define WIFI_SSID ""
-#define WIFI_PASSWORD ""
-#endif
-
-#define AP_SSID "mauri32"
-#define AP_PASSWORD "mauri32led"
-#define HOSTNAME "mauri32"
 
 // Pannelli 32x32, 1/8 scan ("four scan"), due in catena orizzontale
 #define PANEL_RES_X 32
@@ -43,54 +37,22 @@
 #define OE_PIN 15
 #define CLK_PIN 16
 
+// Luminosità minima per gli allarmi, anche se il pannello è basso o spento
+#define ALERT_MIN_BRIGHTNESS 80
+
 MatrixPanel_I2S_DMA *dma = nullptr;
 VirtualMatrixPanel *display = nullptr;
 WebServer server(80);
-Preferences prefs;
 
-struct Settings {
-  int effect = 0;
-  int brightness = 60;  // 0..255, bassa di default: meno corrente
-  int speed = 50;       // 1..100, 50 = velocità normale
-  uint32_t color = 0xFF7A2F;
-} settings;
-
-uint32_t settingsChangedAt = 0;  // 0 = niente da salvare
-
-void loadSettings() {
-  prefs.begin("mauri32", true);
-  settings.effect = constrain(prefs.getInt("effect", settings.effect), 0, effects::count - 1);
-  settings.brightness = prefs.getInt("bright", settings.brightness);
-  settings.speed = prefs.getInt("speed", settings.speed);
-  settings.color = prefs.getUInt("color", settings.color);
-  prefs.end();
-}
-
-// Salva con ritardo: trascinare uno slider non deve scrivere in flash a ogni passo
-void saveSettingsIfIdle() {
-  if (!settingsChangedAt || millis() - settingsChangedAt < 3000) return;
-  prefs.begin("mauri32", false);
-  prefs.putInt("effect", settings.effect);
-  prefs.putInt("bright", settings.brightness);
-  prefs.putInt("speed", settings.speed);
-  prefs.putUInt("color", settings.color);
-  prefs.end();
-  settingsChangedAt = 0;
-}
-
-void showText(const String &line1, const String &line2) {
-  display->fillScreen(0);
-  display->setTextColor(display->color565(255, 255, 255));
-  display->setCursor(1, 4);
-  display->print(line1);
-  display->setCursor(1, 18);
-  display->print(line2);
+void show(const String &line1, const String &line2) {
+  screens::drawText(line1, line2);
+  canvas.flush(display);
 }
 
 void startWifi() {
   WiFi.setHostname(HOSTNAME);
   if (strlen(WIFI_SSID) > 0) {
-    showText("WiFi...", "");
+    show("WiFi...", "");
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     for (int i = 0; i < 30 && WiFi.status() != WL_CONNECTED; i++) delay(500);
@@ -99,6 +61,7 @@ void startWifi() {
   IPAddress ip;
   if (WiFi.status() == WL_CONNECTED) {
     ip = WiFi.localIP();
+    configTzTime(TIMEZONE, "pool.ntp.org", "time.google.com");
   } else {
     WiFi.mode(WIFI_AP);
     WiFi.softAP(AP_SSID, AP_PASSWORD);
@@ -108,39 +71,61 @@ void startWifi() {
   Serial.printf("Dashboard: http://%s  (http://%s.local)\n", ip.toString().c_str(), HOSTNAME);
 
   // L'IP non sta su una riga: prime due cifre sopra, ultime due sotto
-  showText(String(ip[0]) + "." + ip[1] + ".", String(ip[2]) + "." + ip[3]);
+  show(String(ip[0]) + "." + ip[1] + ".", String(ip[2]) + "." + ip[3]);
   delay(4000);
 }
 
 void handleState() {
-  String json = "{\"effect\":" + String(settings.effect) + ",\"brightness\":" + settings.brightness +
-                ",\"speed\":" + settings.speed + ",\"color\":\"#";
-  char hex[7];
-  snprintf(hex, sizeof(hex), "%06X", settings.color);
-  json += String(hex) + "\",\"effects\":[";
+  JsonDocument doc;
+  doc["on"] = settings.on;
+  doc["effect"] = settings.effect;
+  doc["brightness"] = settings.brightness;
+  doc["speed"] = settings.speed;
+  char hex[8];
+  snprintf(hex, sizeof(hex), "#%06X", settings.color);
+  doc["color"] = hex;
+  doc["mode"] = settings.mode;
+  doc["rotation"] = settings.rotation;
+  doc["mqtt"] = ha::connected();
   for (int i = 0; i < effects::count; i++) {
-    if (i) json += ",";
-    json += "{\"id\":\"" + String(effects::list[i].id) + "\",\"name\":\"" + effects::list[i].name + "\"}";
+    doc["effects"][i]["id"] = effects::list[i].id;
+    doc["effects"][i]["name"] = effects::list[i].name;
   }
-  json += "]}";
+  for (int i = 0; i < MODE_COUNT; i++) doc["modes"].add(modeNames[i]);
+  String json;
+  serializeJson(doc, json);
   server.send(200, "application/json", json);
 }
 
 void handleSet() {
+  if (server.hasArg("on")) settings.on = server.arg("on") == "1";
   if (server.hasArg("effect")) settings.effect = constrain(server.arg("effect").toInt(), 0, effects::count - 1);
-  if (server.hasArg("brightness")) {
-    settings.brightness = constrain(server.arg("brightness").toInt(), 0, 255);
-    dma->setBrightness8(settings.brightness);
-  }
+  if (server.hasArg("brightness")) settings.brightness = constrain(server.arg("brightness").toInt(), 0, 255);
   if (server.hasArg("speed")) settings.speed = constrain(server.arg("speed").toInt(), 1, 100);
   if (server.hasArg("color")) settings.color = strtoul(server.arg("color").c_str(), nullptr, 16) & 0xFFFFFF;
-  settingsChangedAt = millis() | 1;
+  if (server.hasArg("mode")) settings.mode = constrain(server.arg("mode").toInt(), 0, MODE_COUNT - 1);
+  if (server.hasArg("rotation")) settings.rotation = constrain(server.arg("rotation").toInt(), 5, 120);
+  settingsChanged();
   server.send(200, "text/plain", "ok");
+}
+
+// Schermata da mostrare: in rotazione cicla Orologio → Calendario → Effetto,
+// saltando il calendario se non ci sono eventi
+int currentScreen() {
+  static int screen = MODE_CLOCK;
+  static uint32_t since = 0;
+  if (settings.mode != MODE_ROTATION) return settings.mode;
+  if (millis() - since >= settings.rotation * 1000UL) {
+    since = millis();
+    do screen = screen == MODE_EFFECT ? MODE_CLOCK : screen + 1;
+    while (screen == MODE_CALENDAR && !screens::hasCalendar());
+  }
+  return screen;
 }
 
 void setup() {
   Serial.begin(115200);
-  loadSettings();
+  settingsLoad();
 
   HUB75_I2S_CFG::i2s_pins pins = {R1_PIN, G1_PIN, B1_PIN, R2_PIN, G2_PIN, B2_PIN,
                                   A_PIN, B_PIN, C_PIN, D_PIN, E_PIN,
@@ -155,14 +140,17 @@ void setup() {
     Serial.println("Allocazione DMA fallita");
     while (true) delay(1000);
   }
-  dma->setBrightness8(settings.brightness);
+  dma->setBrightness8(max(settings.brightness, 40));
   dma->clearScreen();
 
   display = new VirtualMatrixPanel(*dma, NUM_ROWS, NUM_COLS, PANEL_RES_X, PANEL_RES_Y);
   display->setPhysicalPanelScanRate(FOUR_SCAN_32PX_HIGH);
-  effects::begin(display);
+  canvas.cp437(true);
+  canvas.setTextWrap(false);
+  effects::begin();
 
   startWifi();
+  ha::begin();
 
   server.on("/", HTTP_GET, [] { server.send_P(200, "text/html", INDEX_HTML); });
   server.on("/api/state", HTTP_GET, handleState);
@@ -172,7 +160,8 @@ void setup() {
 
 void loop() {
   server.handleClient();
-  saveSettingsIfIdle();
+  ha::loop();
+  settingsLoop();
 
   static uint32_t lastFrame = millis();
   static float t = 0;
@@ -182,5 +171,21 @@ void loop() {
   lastFrame = now;
   t += dt;
 
-  effects::render(settings.effect, t, dt, settings.color);
+  bool alert = screens::alertActive();
+  int brightness = alert ? max(settings.brightness, ALERT_MIN_BRIGHTNESS) : settings.brightness;
+  static int appliedBrightness = -1;
+  if (brightness != appliedBrightness) dma->setBrightness8(appliedBrightness = brightness);
+
+  if (alert) {
+    screens::drawAlert();
+  } else if (!settings.on) {
+    canvas.clear();
+  } else {
+    switch (currentScreen()) {
+      case MODE_CLOCK: screens::drawClock(); break;
+      case MODE_CALENDAR: screens::drawCalendar(); break;
+      default: effects::render(settings.effect, t, dt, settings.color); break;
+    }
+  }
+  canvas.flush(display);
 }

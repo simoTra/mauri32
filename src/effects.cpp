@@ -1,9 +1,13 @@
 #include "effects.h"
 
 #include <Arduino.h>
-#include <ESP32-VirtualMatrixPanel-I2S-DMA.h>
+
+#include "canvas.h"
 
 namespace effects {
+
+constexpr int W = SCREEN_W;
+constexpr int H = SCREEN_H;
 
 const Info list[] = {
     {"lava", "Lava lamp"},     {"plasma", "Plasma"}, {"fire", "Fuoco"},
@@ -12,21 +16,7 @@ const Info list[] = {
 };
 const int count = sizeof(list) / sizeof(list[0]);
 
-static VirtualMatrixPanel *d = nullptr;
-
-// Frame buffer: ogni effetto disegna qui, poi un solo flush evita lo sfarfallio
-static uint8_t fb[H][W][3];
-
-static inline void px(int x, int y, uint8_t r, uint8_t g, uint8_t b) {
-  fb[y][x][0] = r;
-  fb[y][x][1] = g;
-  fb[y][x][2] = b;
-}
-
-static void flush() {
-  for (int y = 0; y < H; y++)
-    for (int x = 0; x < W; x++) d->drawPixelRGB888(x, y, fb[y][x][0], fb[y][x][1], fb[y][x][2]);
-}
+static inline void px(int x, int y, uint8_t r, uint8_t g, uint8_t b) { canvas.px(x, y, r, g, b); }
 
 static void hsv(float h, float s, float v, uint8_t &r, uint8_t &g, uint8_t &b) {
   h -= floorf(h);
@@ -183,7 +173,7 @@ static void starfield(float dt) {
     for (auto &s : stars) newStar(s, true);
     starsReady = true;
   }
-  memset(fb, 0, sizeof(fb));
+  canvas.clear();
   for (auto &s : stars) {
     s.z -= dt * 0.4f;
     int sx = W / 2 + s.x / s.z * 24, sy = H / 2 + s.y / s.z * 12;
@@ -253,10 +243,7 @@ static void solid(uint32_t c) {
 
 // -------------------------------------------------------------------------
 
-void begin(VirtualMatrixPanel *display) {
-  d = display;
-  lifeSeed();
-}
+void begin() { lifeSeed(); }
 
 void render(int effect, float t, float dt, uint32_t color) {
   switch (effect) {
@@ -269,7 +256,6 @@ void render(int effect, float t, float dt, uint32_t color) {
     case 6: gameOfLife(dt); break;
     default: solid(color); break;
   }
-  flush();
 }
 
 }  // namespace effects
